@@ -1,4 +1,4 @@
-﻿local Chatter = CreateFrame("Frame", "ChatterEventFrame")
+local Chatter = CreateFrame("Frame", "ChatterEventFrame")
 
 Chatter.prefix = "CHATTER_ADDON "
 Chatter.roster = {}
@@ -11,12 +11,49 @@ Chatter.tonePollRemaining = 0
 Chatter.pendingBackstoryGuid = nil
 Chatter.backstoryPollElapsed = 0
 Chatter.backstoryPollRemaining = 0
+Chatter.sendQueue = {}
+Chatter.sendElapsed = 0
+Chatter.saveLocked = false
+Chatter.saveLockRemaining = 0
+Chatter.uploadGuid = nil
+-- nil, "sending" while commands are still leaving the queue,
+-- "awaiting" once the last one is out and only the server's
+-- answer is outstanding. Sending a commit and having it
+-- applied are separate things, and the difference decides
+-- when a timeout is meaningful.
+Chatter.uploadState = nil
+-- What the player typed for the bot being saved. Kept until
+-- the server confirms the save so a rejection or a timeout
+-- can hand the edit back instead of losing it.
+Chatter.unsavedTraits = nil
+
+-- The client cuts an outgoing chat line at 255 characters.
+local MAX_CHAT_LENGTH = 255
+-- Longest percent-encoded payload carried by one `put`.
+local CHUNK_BUDGET = 200
+-- One message per interval keeps the upload clear of chat
+-- flood protection.
+local SEND_INTERVAL = 0.3
+-- How long to wait for the server's answer once the whole
+-- upload has been sent. It deliberately does not cover the
+-- upload itself, which is paced at SEND_INTERVAL and takes as
+-- long as it takes: a clock started earlier would be racing
+-- the send queue rather than measuring the server.
+local SAVE_LOCK_TIMEOUT = 20
 
 local function trim(value)
     if not value then
         return ""
     end
     return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Counts UTF-8 characters, matching SetMaxLetters on the
+-- edit boxes and the VARCHAR(64) columns on the server.
+-- Continuation bytes are 0x80-0xBF and are not counted.
+local function utf8len(value)
+    local _, count = string.gsub(value or "", "[^\128-\191]", "")
+    return count
 end
 
 local function sanitizeInput(value)
@@ -26,14 +63,23 @@ local function sanitizeInput(value)
     return trim(value)
 end
 
+-- The client replaces %f (focus name) and %t (target name) in
+-- every outgoing chat line, case-insensitively, so an escape
+-- must never read %F. Bytes 0xF0-0xFF, which only occur in
+-- 4-byte UTF-8 characters, are written as ~FX instead, and ~
+-- itself is always escaped so it can only start one of those.
 function Chatter:Encode(value)
     value = sanitizeInput(value)
     if value == "" then
         return "-"
     end
 
-    return (value:gsub("([^%w%-_%.~])", function(char)
-        return string.format("%%%02X", string.byte(char))
+    return (value:gsub("([^%w%-_%.])", function(char)
+        local byte = string.byte(char)
+        if byte >= 0xF0 then
+            return string.format("~%02X", byte)
+        end
+        return string.format("%%%02X", byte)
     end))
 end
 
@@ -65,6 +111,9 @@ function Chatter:SetStatus(text, r, g, b)
     if self.traitsPanel then
         table.insert(panels, self.traitsPanel)
     end
+    if self.storiesPanel then
+        table.insert(panels, self.storiesPanel)
+    end
     for _, p in ipairs(panels) do
         if p.status then
             p.status:SetText(text or "")
@@ -77,6 +126,146 @@ end
 
 function Chatter:SendCommand(command)
     SendChatMessage(".llmc " .. command, "SAY")
+end
+
+function Chatter:QueueCommand(command)
+    table.insert(self.sendQueue, command)
+end
+
+function Chatter:FlushSendQueue()
+    self.sendQueue = {}
+    self.sendElapsed = 0
+end
+
+function Chatter:HandleSendQueue(elapsed)
+    if #self.sendQueue == 0 then
+        return
+    end
+
+    self.sendElapsed = self.sendElapsed + elapsed
+    if self.sendElapsed < SEND_INTERVAL then
+        return
+    end
+
+    self.sendElapsed = 0
+    self:SendCommand(table.remove(self.sendQueue, 1))
+
+    if #self.sendQueue == 0 and self.uploadState == "sending" then
+        -- The commit has left, but the server has not said
+        -- what it did with it. The upload stays open until it
+        -- answers; only the wait for that answer is timed.
+        self:BeginConfirmWait()
+    end
+end
+
+-- Splits an encoded value on a character budget without ever
+-- cutting a %XX or ~FX escape in half.
+local function startsEscape(char)
+    return char == "%" or char == "~"
+end
+
+function Chatter:SplitEncoded(encoded, budget)
+    local chunks = {}
+    local total = string.len(encoded)
+    local pos = 1
+
+    while pos <= total do
+        local stop = pos + budget - 1
+        if stop >= total then
+            stop = total
+        elseif startsEscape(string.sub(encoded, stop, stop)) then
+            stop = stop - 1
+        elseif startsEscape(string.sub(encoded, stop - 1, stop - 1)) then
+            stop = stop - 2
+        end
+
+        if stop < pos then
+            return nil
+        end
+
+        table.insert(chunks, string.sub(encoded, pos, stop))
+        pos = stop + 1
+    end
+
+    return chunks
+end
+
+function Chatter:LockSave()
+    self.saveLocked = true
+    self.saveLockRemaining = 0
+    self:SetSaveEnabled(false)
+end
+
+-- The whole upload is out on the wire, so from here on
+-- silence is the server failing to answer rather than the
+-- queue still working through its chunks.
+function Chatter:BeginConfirmWait()
+    self.uploadState = "awaiting"
+    self.saveLockRemaining = SAVE_LOCK_TIMEOUT
+end
+
+function Chatter:UnlockSave()
+    self.saveLocked = false
+    self.saveLockRemaining = 0
+    self:UpdateSaveButton()
+end
+
+function Chatter:HandleSaveLock(elapsed)
+    if not self.saveLocked or self.uploadState ~= "awaiting" then
+        return
+    end
+
+    self.saveLockRemaining = self.saveLockRemaining - elapsed
+    if self.saveLockRemaining <= 0 then
+        self:AbortUpload(
+            "The server did not answer. Your traits are"
+                .. " still here — save again to retry.",
+            1, 0.82, 0
+        )
+    end
+end
+
+-- Ends an upload that will not complete, whether the server
+-- rejected it, never answered, or the player moved on.
+-- Everything belonging to it goes at once: a queue left
+-- draining would still send `commit` for an abandoned edit,
+-- and a poll left running would pull the pre-save profile
+-- back over the boxes.
+function Chatter:AbortUpload(message, r, g, b)
+    if self.uploadGuid then
+        self:FlushSendQueue()
+        -- Ignored by the server when it holds nothing staged,
+        -- so it is safe from every abort path.
+        self:SendCommand("cancel " .. self.uploadGuid)
+    end
+    self.uploadGuid = nil
+    self.uploadState = nil
+    self:StopTonePoll()
+    self:StopBackstoryPoll()
+    self:RestoreUnsavedTraits()
+    self:UnlockSave()
+    if message then
+        self:SetStatus(message, r, g, b)
+    end
+end
+
+-- Puts the traits the player typed back into both editors so
+-- an abandoned save can be corrected and retried rather than
+-- silently reverting to what the server still holds.
+function Chatter:RestoreUnsavedTraits()
+    local t = self.unsavedTraits
+    if not t or t.guid ~= self.selectedGuid then
+        return
+    end
+
+    local function apply(p)
+        if not p then return end
+        if p.trait1 then p.trait1:SetText(t.trait1 or "") end
+        if p.trait2 then p.trait2:SetText(t.trait2 or "") end
+        if p.trait3 then p.trait3:SetText(t.trait3 or "") end
+    end
+    apply(self.frame)
+    apply(self.traitsPanel)
 end
 
 function Chatter:StopTonePoll()
@@ -142,6 +331,7 @@ function Chatter:SetRegenStoryEnabled(enabled)
     end
     apply(self.frame)
     apply(self.traitsPanel)
+    apply(self.storiesPanel)
 end
 
 function Chatter:SetSaveEnabled(enabled)
@@ -158,12 +348,17 @@ function Chatter:SetSaveEnabled(enabled)
 end
 
 function Chatter:UpdateSaveButton()
-    local loaded = self.loadedTraits
-    if not loaded then
+    if self.saveLocked then
         self:SetSaveEnabled(false)
         return
     end
-    local p = self.frame or self.traitsPanel
+
+    local loaded = self.loadedTraits
+    if not loaded or self.pendingProfileGuid or self.forgetQueue then
+        self:SetSaveEnabled(false)
+        return
+    end
+    local p = self:GetActivePanel()
     if not p then
         self:SetSaveEnabled(false)
         return
@@ -212,12 +407,12 @@ function Chatter:StartBackstoryPoll(guid)
             0.5, 0.5, 0.5
         )
     end
-    if self.traitsPanel
-        and self.traitsPanel.backstory then
-        self.traitsPanel.backstory:SetText(
+    if self.storiesPanel
+        and self.storiesPanel.backstory then
+        self.storiesPanel.backstory:SetText(
             placeholder
         )
-        self.traitsPanel.backstory:SetTextColor(
+        self.storiesPanel.backstory:SetTextColor(
             0.5, 0.5, 0.5
         )
     end
@@ -284,234 +479,20 @@ function Chatter:RestoreWindowPosition()
     end
 end
 
-local function createLabel(parent, text, x, y)
-    local label = parent:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    label:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
-    label:SetJustifyH("LEFT")
-    label:SetText(text)
-    return label
-end
-
-local function createEditBox(parent, x, y, width, height)
-    local holder = CreateFrame("Frame", nil, parent)
-    holder:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
-    holder:SetWidth(width)
-    holder:SetHeight(height)
-    holder:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8X8",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true,
-        tileSize = 8,
-        edgeSize = 12,
-        insets = {
-            left = 3,
-            right = 3,
-            top = 3,
-            bottom = 3
-        }
-    })
-    holder:SetBackdropColor(0, 0, 0, 0.85)
-    holder:SetBackdropBorderColor(0.55, 0.55, 0.55, 1)
-
-    local box = CreateFrame("EditBox", nil, holder)
-    box:SetAutoFocus(false)
-    box:SetMultiLine(false)
-    box:SetFontObject(GameFontHighlight)
-    box:SetPoint("TOPLEFT", holder, "TOPLEFT", 8, -6)
-    box:SetPoint("BOTTOMRIGHT", holder, "BOTTOMRIGHT", -8, 6)
-    box:SetTextInsets(0, 0, 0, 0)
-    box:SetJustifyH("LEFT")
-
-    holder.editBox = box
-    return box
-end
-
-local function createMultiLineEditBox(
-    parent, x, y, width, height
-)
-    local holder = CreateFrame("Frame", nil, parent)
-    holder:SetPoint("TOPLEFT", parent, "TOPLEFT", x, y)
-    holder:SetWidth(width)
-    holder:SetHeight(height)
-    holder:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8X8",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true,
-        tileSize = 8,
-        edgeSize = 12,
-        insets = {
-            left = 3,
-            right = 3,
-            top = 3,
-            bottom = 3
-        }
-    })
-    holder:SetBackdropColor(0, 0, 0, 0.85)
-    holder:SetBackdropBorderColor(0.55, 0.55, 0.55, 1)
-
-    -- Scrollbar (thin slider on the right)
-    local scrollbar = CreateFrame(
-        "Slider", nil, holder
-    )
-    scrollbar:SetWidth(12)
-    scrollbar:SetPoint(
-        "TOPRIGHT", holder, "TOPRIGHT", -4, -6
-    )
-    scrollbar:SetPoint(
-        "BOTTOMRIGHT", holder, "BOTTOMRIGHT", -4, 6
-    )
-    scrollbar:SetOrientation("VERTICAL")
-    scrollbar:SetMinMaxValues(0, 1)
-    scrollbar:SetValue(0)
-    scrollbar:SetValueStep(1)
-    scrollbar:SetThumbTexture(
-        "Interface\\Buttons\\UI-ScrollBar-Knob"
-    )
-    scrollbar:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8X8",
-    })
-    scrollbar:SetBackdropColor(0.1, 0.1, 0.1, 0.5)
-
-    local scroll = CreateFrame(
-        "ScrollFrame", nil, holder
-    )
-    scroll:SetPoint("TOPLEFT", holder, "TOPLEFT", 6, -6)
-    scroll:SetPoint(
-        "BOTTOMRIGHT", scrollbar, "BOTTOMLEFT", -2, 0
-    )
-
-    local box = CreateFrame("EditBox", nil, scroll)
-    box:SetAutoFocus(false)
-    box:SetMultiLine(true)
-    box:SetFontObject(GameFontHighlight)
-    -- Full width minus scrollbar and padding
-    box:SetWidth(width - 28)
-    box:SetTextInsets(2, 2, 2, 2)
-    box:SetJustifyH("LEFT")
-    scroll:SetScrollChild(box)
-
-    -- Update width dynamically when shown
-    scroll:SetScript("OnSizeChanged", function(self)
-        box:SetWidth(self:GetWidth())
-    end)
-
-    -- Sync helper: update scrollbar range and
-    -- position from current scroll state
-    local function updateScrollbar()
-        local maxScroll = math.max(
-            0,
-            box:GetHeight() - scroll:GetHeight()
-        )
-        scrollbar:SetMinMaxValues(0, maxScroll)
-        if maxScroll > 0 then
-            scrollbar:Show()
-        else
-            scrollbar:Hide()
-        end
-    end
-
-    -- Mouse-wheel scrolling on the holder frame
-    holder:EnableMouseWheel(true)
-    holder:SetScript("OnMouseWheel", function(_, delta)
-        local cur = scroll:GetVerticalScroll()
-        local maxScroll = math.max(
-            0,
-            box:GetHeight() - scroll:GetHeight()
-        )
-        local step = 20
-        local newVal = cur - (delta * step)
-        newVal = math.max(0, math.min(newVal, maxScroll))
-        scroll:SetVerticalScroll(newVal)
-        scrollbar:SetValue(newVal)
-    end)
-
-    -- Scrollbar drag updates scroll position
-    scrollbar:SetScript("OnValueChanged", function(
-        self, value
-    )
-        scroll:SetVerticalScroll(value)
-    end)
-
-    -- Update scrollbar when text changes
-    box:SetScript("OnTextChanged", function()
-        updateScrollbar()
-    end)
-
-    -- Initial scrollbar state (hidden until needed)
-    scrollbar:Hide()
-
-    holder.editBox = box
-    holder.scroll = scroll
-    holder.scrollbar = scrollbar
-    holder.updateScrollbar = updateScrollbar
-    return box
-end
-
-function Chatter:InitDropdown(dropdown)
-    if not dropdown then
-        return
-    end
-
-    UIDropDownMenu_Initialize(dropdown, function(_, level)
-        if level ~= 1 then
-            return
-        end
-
-        if #self.roster == 0 then
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = "No known bots"
-            info.isTitle = true
-            info.notCheckable = true
-            UIDropDownMenu_AddButton(info, level)
-            return
-        end
-
-        for _, bot in ipairs(self.roster) do
-            local info = UIDropDownMenu_CreateInfo()
-            info.text = bot.name
-            info.value = bot.guid
-            info.checked = (bot.guid == self.selectedGuid)
-            info.func = function()
-                Chatter:SelectBot(bot.guid)
-            end
-            UIDropDownMenu_AddButton(info, level)
-        end
-    end)
-
-    UIDropDownMenu_SetWidth(dropdown, 260)
-
-    if self.selectedGuid then
-        for _, bot in ipairs(self.roster) do
-            if bot.guid == self.selectedGuid then
-                UIDropDownMenu_SetText(dropdown, bot.name)
-                return
-            end
-        end
-    end
-
-    UIDropDownMenu_SetText(dropdown, "Select a bot")
-end
-
-function Chatter:UpdateDropdown()
-    if self.frame then
-        self:InitDropdown(self.frame.dropdown)
-    end
-    if self.traitsPanel then
-        self:InitDropdown(self.traitsPanel.dropdown)
-    end
-end
-
-function Chatter:ApplyProfileToPanel(p, profile)
+-- `keepTraits` leaves the three trait boxes alone while still
+-- refreshing tone and backstory, for profiles that arrive
+-- when the player has edits the server has not accepted yet.
+function Chatter:ApplyProfileToPanel(p, profile, keepTraits)
     if not p then
         return
     end
-    if p.trait1 then
+    if p.trait1 and not keepTraits then
         p.trait1:SetText(profile.trait1 or "")
     end
-    if p.trait2 then
+    if p.trait2 and not keepTraits then
         p.trait2:SetText(profile.trait2 or "")
     end
-    if p.trait3 then
+    if p.trait3 and not keepTraits then
         p.trait3:SetText(profile.trait3 or "")
     end
     if p.tone then
@@ -543,6 +524,25 @@ function Chatter:ApplyProfileToPanel(p, profile)
 end
 
 function Chatter:ApplyProfile(profile)
+    if profile.guid ~= self.selectedGuid or self.forgetQueue then
+        return
+    end
+    -- Everything the server sends while an upload is open
+    -- still describes the pre-save bot, down to the tone that
+    -- is about to be regenerated, so none of it is applied.
+    if self.uploadState and self.uploadGuid == profile.guid then
+        return
+    end
+    -- Once the upload is over but the edit was never accepted
+    -- — rejected, timed out — a late reply may still refresh
+    -- tone and backstory, but the trait boxes belong to the
+    -- player until they save successfully or pick another bot.
+    local keepTraits = (
+        self.unsavedTraits ~= nil
+        and self.unsavedTraits.guid == profile.guid
+    )
+    self.pendingProfileGuid = nil
+    self:SetRegenStoryEnabled(not self.pendingBackstoryGuid)
     local awaitingTone = (
         self.pendingToneGuid == profile.guid
     )
@@ -555,16 +555,27 @@ function Chatter:ApplyProfile(profile)
         trait3 = profile.trait3 or "",
     }
 
-    self:ApplyProfileToPanel(self.frame, profile)
-    self:ApplyProfileToPanel(self.traitsPanel, profile)
+    self:ApplyProfileToPanel(self.frame, profile, keepTraits)
+    self:ApplyProfileToPanel(
+        self.traitsPanel, profile, keepTraits
+    )
+    self:ApplyProfileToPanel(
+        self.storiesPanel, profile, keepTraits
+    )
 
-    -- Traits just loaded — no unsaved changes yet
-    self:SetSaveEnabled(false)
+    if keepTraits then
+        -- The boxes still hold an edit the server never took,
+        -- so Save has to stay available to retry it.
+        self:UpdateSaveButton()
+    else
+        -- Traits just loaded — no unsaved changes yet
+        self:SetSaveEnabled(false)
+    end
 
     ChatterDB = ChatterDB or {}
     ChatterDB.selectedGuid = profile.guid
 
-    self:UpdateDropdown()
+    self:UpdateRosterViews()
     if awaitingTone then
         if profile.tone and profile.tone ~= "" then
             self:StopTonePoll()
@@ -587,6 +598,7 @@ function Chatter:ApplyProfile(profile)
 end
 
 function Chatter:SelectBot(guid)
+    if self.forgetQueue then return end
     guid = tonumber(guid)
     if not guid then
         return
@@ -600,29 +612,43 @@ function Chatter:SelectBot(guid)
         self:StopBackstoryPoll()
     end
 
+    -- An edit belongs to the bot it was written for, so
+    -- moving to a different one drops it rather than carrying
+    -- it across, and leaves nothing half-staged behind.
+    if self.unsavedTraits and self.unsavedTraits.guid ~= guid then
+        self.unsavedTraits = nil
+    end
+    if self.uploadGuid and self.uploadGuid ~= guid then
+        self:AbortUpload()
+    end
+
     self.selectedGuid = guid
     self.pendingProfileGuid = guid
-    self:UpdateDropdown()
+    self.loadedTraits = nil
+    self:SetSaveEnabled(false)
+    self:SetRegenStoryEnabled(false)
+    local empty = {trait1 = "", trait2 = "", trait3 = "",
+        tone = "", backstory = ""}
+    self:ApplyProfileToPanel(self.frame, empty)
+    self:ApplyProfileToPanel(self.traitsPanel, empty)
+    self:ApplyProfileToPanel(self.storiesPanel, empty)
+    self:UpdateRosterViews()
     self:SetStatus("Loading bot profile...", 1, 0.82, 0)
     self:SendCommand("get " .. guid)
 end
 
 function Chatter:RequestRoster()
-    -- Opening the panel and pressing Refresh can otherwise create two
-    -- overlapping streams. The second ROSTER_END used to clear the first.
-    if self.pendingRoster then
-        self:SetStatus(
-            "Roster request already in progress.", 1, 0.82, 0
-        )
-        return
-    end
+    if self.forgetQueue or self.pendingRoster then return end
     self.pendingRoster = {}
     self.pendingRosterGuids = {}
+    self.rosterElapsed = 0
+    self:UpdateRosterViews()
     self:SetStatus("Requesting roster...", 1, 0.82, 0)
     self:SendCommand("roster")
 end
 
 function Chatter:SaveProfile()
+    if self.pendingProfileGuid or self.forgetQueue then return end
     if not self.selectedGuid then
         self:SetStatus("Select a bot first.", 1, 0.2, 0.2)
         return
@@ -647,14 +673,15 @@ function Chatter:SaveProfile()
         return
     end
 
-    if string.len(trait1) > 64 or string.len(trait2) > 64
-        or string.len(trait3) > 64 then
+    if utf8len(trait1) > 64 or utf8len(trait2) > 64
+        or utf8len(trait3) > 64 then
         self:SetStatus("Traits must stay under 64 characters.", 1, 0.2, 0.2)
         return
     end
 
     -- Store pending traits for use after confirm
     self.pendingTraits = {
+        guid = self.selectedGuid,
         trait1 = trait1,
         trait2 = trait2,
         trait3 = trait3,
@@ -679,24 +706,89 @@ function Chatter:SaveProfile()
     end
 end
 
+-- Uploads the traits one `put` per chunk, then commits.
+-- Returns false if a trait somehow refuses to split.
+function Chatter:QueueChunkedSave(guid, t)
+    local fields = {
+        { "t1", t.trait1 },
+        { "t2", t.trait2 },
+        { "t3", t.trait3 },
+    }
+
+    local queued = {}
+    for _, field in ipairs(fields) do
+        local chunks = self:SplitEncoded(
+            self:Encode(field[2]), CHUNK_BUDGET
+        )
+        if not chunks then
+            return false
+        end
+        for i = 1, #chunks do
+            table.insert(queued, string.format(
+                "put %d %s %d %d %s",
+                guid, field[1], i, #chunks, chunks[i]
+            ))
+        end
+    end
+
+    for _, command in ipairs(queued) do
+        self:QueueCommand(command)
+    end
+    self:QueueCommand(string.format("commit %d", guid))
+    self.uploadGuid = guid
+    self.uploadState = "sending"
+    return true
+end
+
 function Chatter:DoSaveProfile()
     local t = self.pendingTraits
-    if not t or not self.selectedGuid then
+    if not t or t.guid ~= self.selectedGuid
+        or self.pendingProfileGuid or self.forgetQueue then
         return
     end
 
     local guid = self.selectedGuid
     self:StopTonePoll()
     self:StopBackstoryPoll()
-    self:SendCommand(
-        string.format(
-            "set %d %s %s %s",
-            guid,
-            self:Encode(t.trait1),
-            self:Encode(t.trait2),
-            self:Encode(t.trait3)
-        )
+    self:FlushSendQueue()
+
+    local line = string.format(
+        "set %d %s %s %s",
+        guid,
+        self:Encode(t.trait1),
+        self:Encode(t.trait2),
+        self:Encode(t.trait3)
     )
+
+    -- Remember what the player typed before anything can
+    -- overwrite the boxes: until the server confirms the save
+    -- this is the only copy of the edit that exists.
+    self.unsavedTraits = {
+        guid = guid,
+        trait1 = t.trait1,
+        trait2 = t.trait2,
+        trait3 = t.trait3,
+    }
+    self.pendingTraits = nil
+
+    if string.len(".llmc " .. line) <= MAX_CHAT_LENGTH then
+        self.uploadGuid = guid
+        self.uploadState = "sending"
+        self:SendCommand(line)
+        self:LockSave()
+        -- A single line is already gone, so the wait for the
+        -- answer starts immediately.
+        self:BeginConfirmWait()
+    elseif self:QueueChunkedSave(guid, t) then
+        self:LockSave()
+    else
+        self.unsavedTraits = nil
+        self:SetStatus(
+            "Could not send these traits.", 1, 0.2, 0.2
+        )
+        return
+    end
+
     -- Start polls immediately so placeholders appear
     -- without waiting for the server round-trip
     self:StartTonePoll(guid)
@@ -705,23 +797,6 @@ function Chatter:DoSaveProfile()
         "Saving traits and regenerating tone"
             .. " and backstory...",
         1, 0.82, 0
-    )
-    self.pendingTraits = nil
-end
-
-function Chatter:ConfirmForget()
-    if not self.selectedGuid then
-        self:SetStatus(
-            "Select a bot first.", 1, 0.2, 0.2
-        )
-        return
-    end
-
-    local botName = self:GetSelectedName()
-        or tostring(self.selectedGuid)
-
-    StaticPopup_Show(
-        "CHATTER_CONFIRM_FORGET", botName
     )
 end
 
@@ -733,23 +808,14 @@ function Chatter:GetSelectedName()
     if not guid then return nil end
     for _, entry in ipairs(self.roster or {}) do
         if entry.guid == guid then
-            return self:Decode(entry.name)
+            return entry.name
         end
     end
     return nil
 end
 
-function Chatter:ForgetBot()
-    if not self.selectedGuid then return end
-    self:SetStatus(
-        "Forgetting bot...", 1, 0.82, 0
-    )
-    self:SendCommand(
-        "forget " .. self.selectedGuid
-    )
-end
-
 function Chatter:RegenBackstory()
+    if self.pendingProfileGuid or self.forgetQueue then return end
     if not self.selectedGuid then
         self:SetStatus("Select a bot first.", 1, 0.2, 0.2)
         return
@@ -762,360 +828,6 @@ function Chatter:RegenBackstory()
     self:SetStatus(
         "Regenerating backstory...", 1, 0.82, 0
     )
-end
-
-function Chatter:BuildFrame()
-    if self.frame then
-        return
-    end
-
-    local frame = CreateFrame("Frame", "ChatterMainFrame", UIParent)
-    frame:SetWidth(480)
-    frame:SetHeight(620)
-    frame:SetClampedToScreen(true)
-    frame:SetMovable(true)
-    frame:EnableMouse(true)
-    frame:RegisterForDrag("LeftButton")
-    frame:SetScript("OnDragStart", function(self)
-        self:StartMoving()
-    end)
-    frame:SetScript("OnDragStop", function(self)
-        self:StopMovingOrSizing()
-        Chatter:SaveWindowPosition()
-    end)
-    frame:SetBackdrop({
-        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true,
-        tileSize = 16,
-        edgeSize = 16,
-        insets = {
-            left = 4,
-            right = 4,
-            top = 4,
-            bottom = 4
-        }
-    })
-    frame:SetBackdropColor(0, 0, 0, 0.9)
-    frame:Hide()
-
-    local close = CreateFrame("Button", nil, frame, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -5, -5)
-
-    local title = frame:CreateFontString(
-        nil, "OVERLAY", "GameFontNormalLarge"
-    )
-    title:SetPoint("TOPLEFT", frame, "TOPLEFT", 16, -14)
-    title:SetText("Bot Traits")
-
-    local subtitle = frame:CreateFontString(
-        nil, "OVERLAY", "GameFontHighlightSmall"
-    )
-    subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -6)
-    subtitle:SetText(
-        "Edit persistent bot traits and view"
-        .. " generated tone"
-    )
-
-    createLabel(frame, "Known bots", 18, -70)
-
-    local dropdown = CreateFrame(
-        "Frame", "ChatterBotDropdown",
-        frame, "UIDropDownMenuTemplate"
-    )
-    dropdown:SetPoint("TOPLEFT", frame, "TOPLEFT", 4, -86)
-    frame.dropdown = dropdown
-
-    local refresh = CreateFrame(
-        "Button", nil, frame, "UIPanelButtonTemplate"
-    )
-    refresh:SetWidth(80)
-    refresh:SetHeight(24)
-    refresh:SetPoint("LEFT", dropdown, "RIGHT", -10, 2)
-    refresh:SetText("Refresh")
-    refresh:SetScript("OnClick", function()
-        Chatter:RequestRoster()
-    end)
-
-    local forget = CreateFrame(
-        "Button", nil, frame, "UIPanelButtonTemplate"
-    )
-    forget:SetWidth(70)
-    forget:SetHeight(24)
-    forget:SetPoint("LEFT", refresh, "RIGHT", 4, 0)
-    forget:SetText("Forget")
-    forget:SetScript("OnClick", function()
-        Chatter:ConfirmForget()
-    end)
-
-    createLabel(frame, "Trait 1", 18, -126)
-    frame.trait1 = createEditBox(frame, 18, -144, 435, 24)
-    frame.trait1:SetMaxLetters(64)
-    frame.trait1:SetScript("OnTextChanged", function()
-        Chatter:UpdateSaveButton()
-    end)
-
-    createLabel(frame, "Trait 2", 18, -174)
-    frame.trait2 = createEditBox(frame, 18, -192, 435, 24)
-    frame.trait2:SetMaxLetters(64)
-    frame.trait2:SetScript("OnTextChanged", function()
-        Chatter:UpdateSaveButton()
-    end)
-
-    createLabel(frame, "Trait 3", 18, -222)
-    frame.trait3 = createEditBox(frame, 18, -240, 435, 24)
-    frame.trait3:SetMaxLetters(64)
-    frame.trait3:SetScript("OnTextChanged", function()
-        Chatter:UpdateSaveButton()
-    end)
-
-    createLabel(frame, "Tone (generated)", 18, -280)
-    frame.tone = createEditBox(frame, 18, -298, 435, 24)
-    frame.tone:SetMaxLetters(120)
-    frame.tone:EnableMouse(false)
-
-    createLabel(frame, "Background Story", 18, -360)
-    frame.backstory = createMultiLineEditBox(
-        frame, 18, -378, 435, 130
-    )
-    frame.backstory:SetMaxLetters(1000)
-    frame.backstory:EnableMouse(false)
-    frame.backstory:SetTextColor(0.7, 0.7, 0.7)
-
-    local regenStory = CreateFrame(
-        "Button", nil, frame, "UIPanelButtonTemplate"
-    )
-    regenStory:SetWidth(130)
-    regenStory:SetHeight(22)
-    regenStory:SetPoint(
-        "TOPLEFT", frame, "TOPLEFT", 18, -516
-    )
-    regenStory:SetText("Regenerate Story")
-    regenStory:SetScript("OnClick", function()
-        Chatter:RegenBackstory()
-    end)
-    frame.regenStoryBtn = regenStory
-
-    local status = frame:CreateFontString(
-        nil, "OVERLAY", "GameFontNormalSmall"
-    )
-    status:SetPoint("BOTTOMLEFT", frame, "BOTTOMLEFT", 18, 20)
-    status:SetWidth(200)
-    status:SetJustifyH("LEFT")
-    status:SetText("")
-    frame.status = status
-
-    local closeButton = CreateFrame(
-        "Button", nil, frame, "UIPanelButtonTemplate"
-    )
-    closeButton:SetWidth(90)
-    closeButton:SetHeight(26)
-    closeButton:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -18, 14)
-    closeButton:SetText("Close")
-    closeButton:SetScript("OnClick", function()
-        frame:Hide()
-    end)
-
-    local save = CreateFrame(
-        "Button", nil, frame, "UIPanelButtonTemplate"
-    )
-    save:SetWidth(120)
-    save:SetHeight(26)
-    save:SetPoint("RIGHT", closeButton, "LEFT", -10, 0)
-    save:SetText("Save Traits")
-    save:SetScript("OnClick", function()
-        Chatter:SaveProfile()
-    end)
-    save:Disable()
-    frame.saveBtn = save
-
-    self.frame = frame
-    self:RestoreWindowPosition()
-    self:UpdateDropdown()
-end
-
-local function addCategory(panel)
-    if type(InterfaceOptions_AddCategory) == "function" then
-        InterfaceOptions_AddCategory(panel)
-    elseif type(InterfaceOptionsFrame_AddCategory) == "function" then
-        InterfaceOptionsFrame_AddCategory(panel)
-    elseif type(INTERFACEOPTIONS_ADDONCATEGORIES) == "table" then
-        table.insert(INTERFACEOPTIONS_ADDONCATEGORIES, panel)
-    end
-end
-
-function Chatter:BuildOptionsPanel()
-    if self.optionsPanel then
-        return
-    end
-
-    -- Parent panel: overview and slash commands
-    local parent = CreateFrame(
-        "Frame",
-        "ChatterOptionsPanel",
-        UIParent
-    )
-    parent.name = "Chatter"
-    parent:Hide()
-
-    local title = parent:CreateFontString(
-        nil, "ARTWORK", "GameFontNormalLarge"
-    )
-    title:SetPoint("TOPLEFT", 16, -16)
-    title:SetText("Chatter")
-
-    local desc = parent:CreateFontString(
-        nil, "ARTWORK", "GameFontHighlight"
-    )
-    desc:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
-    desc:SetText(
-        "Ambient bot conversation module for"
-        .. " mod-llm-chatter"
-    )
-
-    local slashHint = parent:CreateFontString(
-        nil, "ARTWORK", "GameFontNormal"
-    )
-    slashHint:SetPoint("TOPLEFT", desc, "BOTTOMLEFT", 0, -16)
-    slashHint:SetText("Slash commands: /chatter or /llmc")
-
-    addCategory(parent)
-    self.optionsPanel = parent
-
-    -- Child panel: Bot Traits editor
-    local child = CreateFrame(
-        "Frame",
-        "ChatterTraitsPanel",
-        UIParent
-    )
-    child.name = "Bot Traits"
-    child.parent = "Chatter"
-    child:Hide()
-
-    local cTitle = child:CreateFontString(
-        nil, "ARTWORK", "GameFontNormalLarge"
-    )
-    cTitle:SetPoint("TOPLEFT", 16, -16)
-    cTitle:SetText("Bot Traits")
-
-    local cDesc = child:CreateFontString(
-        nil, "ARTWORK", "GameFontHighlightSmall"
-    )
-    cDesc:SetPoint("TOPLEFT", cTitle, "BOTTOMLEFT", 0, -6)
-    cDesc:SetText(
-        "Edit persistent bot traits and view"
-        .. " generated tone"
-    )
-
-    createLabel(child, "Known bots", 18, -70)
-
-    local dropdown = CreateFrame(
-        "Frame",
-        "ChatterOptBotDropdown",
-        child,
-        "UIDropDownMenuTemplate"
-    )
-    dropdown:SetPoint("TOPLEFT", child, "TOPLEFT", 4, -86)
-    child.dropdown = dropdown
-
-    local refresh = CreateFrame(
-        "Button", nil, child, "UIPanelButtonTemplate"
-    )
-    refresh:SetWidth(80)
-    refresh:SetHeight(24)
-    refresh:SetPoint("LEFT", dropdown, "RIGHT", -10, 2)
-    refresh:SetText("Refresh")
-    refresh:SetScript("OnClick", function()
-        Chatter:RequestRoster()
-    end)
-
-    local cForget = CreateFrame(
-        "Button", nil, child, "UIPanelButtonTemplate"
-    )
-    cForget:SetWidth(70)
-    cForget:SetHeight(24)
-    cForget:SetPoint("LEFT", refresh, "RIGHT", 4, 0)
-    cForget:SetText("Forget")
-    cForget:SetScript("OnClick", function()
-        Chatter:ConfirmForget()
-    end)
-
-    createLabel(child, "Trait 1", 18, -126)
-    child.trait1 = createEditBox(child, 18, -144, 435, 24)
-    child.trait1:SetMaxLetters(64)
-    child.trait1:SetScript("OnTextChanged", function()
-        Chatter:UpdateSaveButton()
-    end)
-
-    createLabel(child, "Trait 2", 18, -174)
-    child.trait2 = createEditBox(child, 18, -192, 435, 24)
-    child.trait2:SetMaxLetters(64)
-    child.trait2:SetScript("OnTextChanged", function()
-        Chatter:UpdateSaveButton()
-    end)
-
-    createLabel(child, "Trait 3", 18, -222)
-    child.trait3 = createEditBox(child, 18, -240, 435, 24)
-    child.trait3:SetMaxLetters(64)
-    child.trait3:SetScript("OnTextChanged", function()
-        Chatter:UpdateSaveButton()
-    end)
-
-    createLabel(child, "Tone (generated)", 18, -280)
-    child.tone = createEditBox(child, 18, -298, 435, 24)
-    child.tone:SetMaxLetters(120)
-    child.tone:EnableMouse(false)
-
-    createLabel(child, "Background Story", 18, -360)
-    child.backstory = createMultiLineEditBox(
-        child, 18, -378, 435, 130
-    )
-    child.backstory:SetMaxLetters(1000)
-    child.backstory:EnableMouse(false)
-    child.backstory:SetTextColor(0.7, 0.7, 0.7)
-
-    local cRegenStory = CreateFrame(
-        "Button", nil, child, "UIPanelButtonTemplate"
-    )
-    cRegenStory:SetWidth(130)
-    cRegenStory:SetHeight(22)
-    cRegenStory:SetPoint(
-        "TOPLEFT", child, "TOPLEFT", 18, -516
-    )
-    cRegenStory:SetText("Regenerate Story")
-    cRegenStory:SetScript("OnClick", function()
-        Chatter:RegenBackstory()
-    end)
-    child.regenStoryBtn = cRegenStory
-
-    local status = child:CreateFontString(
-        nil, "OVERLAY", "GameFontNormalSmall"
-    )
-    status:SetPoint("TOPLEFT", child, "TOPLEFT", 18, -546)
-    status:SetWidth(250)
-    status:SetJustifyH("LEFT")
-    status:SetText("")
-    child.status = status
-
-    local save = CreateFrame(
-        "Button", nil, child, "UIPanelButtonTemplate"
-    )
-    save:SetWidth(120)
-    save:SetHeight(26)
-    save:SetPoint("TOPRIGHT", child, "TOPRIGHT", -18, -540)
-    save:SetText("Save Traits")
-    save:SetScript("OnClick", function()
-        Chatter:SaveProfile()
-    end)
-    save:Disable()
-    child.saveBtn = save
-
-    child:SetScript("OnShow", function()
-        Chatter:RequestRoster()
-    end)
-
-    addCategory(child)
-    self.traitsPanel = child
 end
 
 function Chatter:Toggle()
@@ -1162,16 +874,25 @@ function Chatter:FinishRoster()
         return string.lower(a.name) < string.lower(b.name)
     end)
 
-    self:UpdateDropdown()
+    self:UpdateRosterViews()
 
     if #self.roster == 0 then
         self.selectedGuid = nil
+        self.pendingProfileGuid = nil
+        self.loadedTraits = nil
+        ChatterDB.selectedGuid = nil
+        self:StopTonePoll()
+        self:StopBackstoryPoll()
+        self:SetSaveEnabled(false)
+        self:SetRegenStoryEnabled(false)
+        self:UpdateRosterViews()
         local empty = {
             trait1 = "", trait2 = "", trait3 = "",
             tone = "", backstory = "",
         }
         self:ApplyProfileToPanel(self.frame, empty)
         self:ApplyProfileToPanel(self.traitsPanel, empty)
+        self:ApplyProfileToPanel(self.storiesPanel, empty)
         self:SetStatus("No known bots yet.", 1, 0.82, 0)
         return
     end
@@ -1230,6 +951,12 @@ function Chatter:HandleBackstoryPayload(rest)
     local numGuid = tonumber(guid)
     local text = self:Decode(encoded or "-")
 
+    -- Stale while an upload is still open: this is the story
+    -- the save is about to replace or regenerate.
+    if self.uploadState and self.uploadGuid == numGuid then
+        return
+    end
+
     -- Only apply non-empty backstory to boxes;
     -- empty means still generating — preserve
     -- the "Creating background story..." placeholder
@@ -1241,10 +968,10 @@ function Chatter:HandleBackstoryPayload(rest)
                 0.7, 0.7, 0.7
             )
         end
-        if self.traitsPanel
-            and self.traitsPanel.backstory then
-            self.traitsPanel.backstory:SetText(text)
-            self.traitsPanel.backstory:SetTextColor(
+        if self.storiesPanel
+            and self.storiesPanel.backstory then
+            self.storiesPanel.backstory:SetText(text)
+            self.storiesPanel.backstory:SetTextColor(
                 0.7, 0.7, 0.7
             )
         end
@@ -1308,8 +1035,16 @@ function Chatter:HandleSystemMessage(message)
         local guid, name, flag = string.match(
             rest, "^(%d+)%s+(%S+)%s+(%S+)"
         )
-        if guid and name then
+        if guid and name and tonumber(guid) == self.selectedGuid
+            and not self.forgetQueue then
             self.selectedGuid = tonumber(guid)
+            -- The server applied the edit. Only now is the
+            -- upload over and the typed text the saved text.
+            self:FlushSendQueue()
+            self.uploadGuid = nil
+            self.uploadState = nil
+            self.unsavedTraits = nil
+            self:UnlockSave()
             local changed = (flag == "changed")
             if changed then
                 -- Polls were started in DoSaveProfile;
@@ -1355,47 +1090,36 @@ function Chatter:HandleSystemMessage(message)
     end
 
     if command == "FORGOTTEN" then
-        local guid, name = string.match(
-            rest, "^(%d+)%s+(%S+)$"
-        )
-        local displayName = guid and name
-            and self:Decode(name) or "Bot"
-        self:SetStatus(
-            displayName .. " forgotten.",
-            0.4, 1, 0.4
-        )
-        self:StopTonePoll()
-        self:StopBackstoryPoll()
-        self.selectedGuid = nil
-        self.loadedTraits = nil
-        self:SetSaveEnabled(false)
-        local empty = {
-            trait1 = "", trait2 = "",
-            trait3 = "", tone = "",
-            backstory = "",
-        }
-        self:ApplyProfileToPanel(self.frame, empty)
-        self:ApplyProfileToPanel(
-            self.traitsPanel, empty
-        )
-        self:RequestRoster()
+        self:HandleForgotten(tonumber(string.match(rest, "^(%d+)%s")))
         return
     end
 
     if command == "ERROR" then
+        if self.forgetQueue then
+            self:FinishForgetBatch("Stopped: " .. self:Decode(
+                string.match(rest, "^%S+%s*(.-)$") or rest))
+            return
+        end
+        self.pendingRoster = nil
         local _, encoded = string.match(
             rest, "^(%S+)%s*(.-)$"
         )
-        self:SetStatus(
-            self:Decode(encoded), 1, 0.2, 0.2
-        )
+        local text = self:Decode(encoded)
+        if self.uploadState then
+            -- The rejection belongs to the save in flight, so
+            -- the whole save ends here — queue, polls and all
+            -- — with the player's traits handed back.
+            self:AbortUpload(text, 1, 0.2, 0.2)
+        else
+            self:UnlockSave()
+            self:SetStatus(text, 1, 0.2, 0.2)
+        end
     end
 end
 
 local function chatterSystemFilter(_, _, message, ...)
     if type(message) == "string"
         and string.find(message, "^" .. Chatter.prefix) then
-        Chatter:HandleSystemMessage(message)
         return true
     end
     return false
@@ -1414,19 +1138,6 @@ StaticPopupDialogs["CHATTER_CONFIRM_SAVE_TRAITS"] = {
     preferredIndex = 3,
 }
 
-StaticPopupDialogs["CHATTER_CONFIRM_FORGET"] = {
-    text = "Forget %s? Their memories with you will be erased. Their personality is preserved.",
-    button1 = "Forget",
-    button2 = "Cancel",
-    OnAccept = function()
-        Chatter:ForgetBot()
-    end,
-    timeout = 0,
-    whileDead = false,
-    hideOnEscape = true,
-    preferredIndex = 3,
-}
-
 SLASH_CHATTER1 = "/chatter"
 SLASH_CHATTER2 = "/llmc"
 SlashCmdList["CHATTER"] = function()
@@ -1434,11 +1145,22 @@ SlashCmdList["CHATTER"] = function()
 end
 
 Chatter:SetScript("OnUpdate", function(self, elapsed)
+    self:HandleSendQueue(elapsed)
+    self:HandleSaveLock(elapsed)
+    if self.pendingRoster then
+        self.rosterElapsed = (self.rosterElapsed or 0) + elapsed
+        if self.rosterElapsed >= 10 then
+            self.pendingRoster = nil
+            self:UpdateRosterViews()
+            self:SetStatus("Roster request timed out. Use Refresh.", 1, 0.4, 0.3)
+        end
+    end
+    self:HandleForgetQueue(elapsed)
     self:HandleTonePoll(elapsed)
     self:HandleBackstoryPoll(elapsed)
 end)
 
-Chatter:SetScript("OnEvent", function(self, event)
+Chatter:SetScript("OnEvent", function(self, event, message)
     if event == "PLAYER_LOGIN" then
         ChatterDB = ChatterDB or {}
         self:BuildOptionsPanel()
@@ -1449,12 +1171,12 @@ Chatter:SetScript("OnEvent", function(self, event)
         )
     elseif event == "PLAYER_LOGOUT" then
         self:SaveWindowPosition()
+    elseif event == "CHAT_MSG_SYSTEM" then
+        -- Filters run once per chat window; process each response only once.
+        self:HandleSystemMessage(message)
     end
 end)
 
 Chatter:RegisterEvent("PLAYER_LOGIN")
 Chatter:RegisterEvent("PLAYER_LOGOUT")
-
-
-
-
+Chatter:RegisterEvent("CHAT_MSG_SYSTEM")
